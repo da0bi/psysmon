@@ -86,9 +86,6 @@ class DummyDockingFrame(object):
         return DockingFrame.is_input_control_focused(
             self, include_list_controls=include_list_controls)
 
-    def _is_panel_toggle_chord(self, event):
-        return DockingFrame._is_panel_toggle_chord(self, event)
-
     def _on_docking_char_hook(self, event):
         return DockingFrame._on_docking_char_hook(self, event)
 
@@ -131,6 +128,14 @@ class FocusHandlingTestCase(unittest.TestCase):
         focused = FloatTextCtrl()
 
         native_events = [
+            MockKeyEvent(ord('0')),
+            MockKeyEvent(ord('5')),
+            MockKeyEvent(ord('.')),
+            MockKeyEvent(wx.WXK_BACK),
+            MockKeyEvent(wx.WXK_DELETE),
+            MockKeyEvent(wx.WXK_HOME),
+            MockKeyEvent(wx.WXK_END),
+            MockKeyEvent(wx.WXK_RETURN),
             MockKeyEvent(wx.WXK_LEFT),
             MockKeyEvent(wx.WXK_RIGHT),
             MockKeyEvent(wx.WXK_LEFT, shift=True),
@@ -149,7 +154,6 @@ class FocusHandlingTestCase(unittest.TestCase):
             MockKeyEvent(ord('m')),
             MockKeyEvent(ord('z')),
             MockKeyEvent(ord('Z'), shift=True),
-            MockKeyEvent(ord('Z'), ctrl=True),
             MockKeyEvent(ord('Z'), ctrl=True, shift=True),  # Redo
             MockKeyEvent(ord('A'), ctrl=True),
             MockKeyEvent(ord('C'), ctrl=True),
@@ -165,10 +169,39 @@ class FocusHandlingTestCase(unittest.TestCase):
             for evt in native_events:
                 frame._on_docking_char_hook(evt)
                 self.assertFalse(frame._accelerator_table_active)
-                self.assertTrue(evt.next_event_allowed,
-                                f"Expected DoAllowNextEvent for key={evt.GetKeyCode()}")
-                self.assertFalse(evt.skipped,
-                                 f"Expected no Skip for key={evt.GetKeyCode()}")
+                self.assertTrue(evt.skipped,
+                                f"Expected Skip for key={evt.GetKeyCode()}")
+                self.assertFalse(evt.next_event_allowed,
+                                 f"Must NOT call DoAllowNextEvent (wxGTK3 3.2.8 bug) for key={evt.GetKeyCode()}")
+
+    def test_char_hook_input_focused_blocks_bare_ctrl_z(self):
+        frame = DummyDockingFrame()
+        focused = FloatTextCtrl()
+
+        blocked_events = [
+            MockKeyEvent(ord('Z'), ctrl=True),
+            MockKeyEvent(ord('z'), ctrl=True),
+            MockKeyEvent(ord('Z'), cmd=True),
+            MockKeyEvent(ord('z'), cmd=True),
+        ]
+        allowed_events = [
+            MockKeyEvent(ord('Z'), ctrl=True, shift=True),  # Redo
+            MockKeyEvent(ord('Z'), alt=True),               # Zoom prefs toggle
+            MockKeyEvent(ord('Z'), ctrl=True, alt=True),    # AltGr
+        ]
+
+        with patch('wx.Window.FindFocus', return_value=focused):
+            for evt in blocked_events:
+                frame._on_docking_char_hook(evt)
+                self.assertFalse(frame._accelerator_table_active)
+                self.assertFalse(evt.skipped)
+                self.assertFalse(evt.next_event_allowed)
+
+            for evt in allowed_events:
+                frame._on_docking_char_hook(evt)
+                self.assertFalse(frame._accelerator_table_active)
+                self.assertTrue(evt.skipped)
+                self.assertFalse(evt.next_event_allowed)
 
     def test_char_hook_input_focused_allows_panel_toggle_chords(self):
         frame = DummyDockingFrame()
@@ -266,12 +299,13 @@ class FocusHandlingTestCase(unittest.TestCase):
         choice.GetParent.return_value = None
 
         with patch('wx.Window.FindFocus', return_value=choice):
-            # Up/Down/Space stay inside Choice widget
+            # Up/Down/Space deactivate AcceleratorTable and skip natively into Choice
             for key in (wx.WXK_UP, wx.WXK_DOWN, wx.WXK_SPACE):
                 evt = MockKeyEvent(key)
                 frame._on_docking_char_hook(evt)
-                self.assertTrue(evt.next_event_allowed)
-                self.assertFalse(evt.skipped)
+                self.assertFalse(frame._accelerator_table_active)
+                self.assertTrue(evt.skipped)
+                self.assertFalse(evt.next_event_allowed)
 
             # Left/Right still pan seismogram
             evt_right = MockKeyEvent(wx.WXK_RIGHT)
@@ -413,9 +447,10 @@ class FocusHandlingTestCase(unittest.TestCase):
             evt.Skip.assert_called_once()
 
     def test_real_wx_key_event_subclass_chaining(self):
-        ''' Verify that even if a subclass CHAR_HOOK handler called event.Skip()
-        before DockingFrame._on_docking_char_hook, calling Skip(False) +
-        DoAllowNextEvent() cleanly prevents accelerator dispatch.
+        ''' Verify that when a subclass CHAR_HOOK handler skips to
+        DockingFrame._on_docking_char_hook, normal keys remain skipped without
+        calling DoAllowNextEvent() (avoiding the wxWidgets 3.2.8 wxGTK3
+        SendCharHookEvent bug), while bare Ctrl+Z is blocked from MenuBar Undo.
         '''
         frame = DummyDockingFrame()
         evt = wx.KeyEvent(wx.wxEVT_CHAR_HOOK)
@@ -427,8 +462,18 @@ class FocusHandlingTestCase(unittest.TestCase):
 
         with patch('wx.Window.FindFocus', return_value=FloatTextCtrl()):
             frame._on_docking_char_hook(evt)
-            self.assertFalse(evt.GetSkipped())
-            self.assertTrue(evt.IsNextEventAllowed())
+            self.assertTrue(evt.GetSkipped())
+            self.assertFalse(evt.IsNextEventAllowed())
+            self.assertFalse(frame._accelerator_table_active)
+
+            # Bare Ctrl+Z must be blocked (Skip(False)) so MenuBar Undo Zoom does not fire
+            evt_ctrl_z = wx.KeyEvent(wx.wxEVT_CHAR_HOOK)
+            evt_ctrl_z.SetKeyCode(ord('Z'))
+            evt_ctrl_z.SetControlDown(True)
+            evt_ctrl_z.Skip()
+            frame._on_docking_char_hook(evt_ctrl_z)
+            self.assertFalse(evt_ctrl_z.GetSkipped())
+            self.assertFalse(evt_ctrl_z.IsNextEventAllowed())
             self.assertFalse(frame._accelerator_table_active)
 
     def test_field_on_focus_handles_input_vs_button_and_checkbox(self):

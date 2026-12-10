@@ -206,57 +206,36 @@ class DockingFrame(wx.Frame):
         return False
 
 
-    def _is_panel_toggle_chord(self, event):
-        ''' Return True only for intentional dock/view toggle chords
-        (e.g. Alt+R, Alt+D, Alt+Z, Ctrl+R, Ctrl+D, Ctrl+S, Ctrl+E, Ctrl+P)
-        that should still reach the MenuBar while a preference field has focus.
-        '''
-        key_code = event.GetKeyCode()
-        if ord('a') <= key_code <= ord('z'):
-            upper_code = key_code - 32
-        elif ord('A') <= key_code <= ord('Z'):
-            upper_code = key_code
-        else:
-            return False
-
-        cmd_down = event.CmdDown() if hasattr(event, 'CmdDown') else False
-        ctrl_down = event.ControlDown() or cmd_down
-        alt_down = event.AltDown()
-        shift_down = event.ShiftDown()
-
-        # Never treat AltGr (Ctrl+Alt combined on European keyboards) as a toggle chord.
-        if ctrl_down and alt_down:
-            return False
-
-        # Pure Alt+<A-Z> toggles preference docks (e.g. Alt+R, Alt+D, Alt+S, Alt+E, Alt+Z).
-        if alt_down and not shift_down:
-            return True
-
-        # Pure Ctrl+<A-Z> toggles views, excluding standard text-editing shortcuts.
-        text_edit_keys = (ord('A'), ord('C'), ord('V'), ord('X'), ord('Z'), ord('Y'))
-        if ctrl_down and not shift_down and upper_code not in text_edit_keys:
-            return True
-
-        return False
-
-
     def _on_docking_char_hook(self, event):
-        ''' Intercept key events before AcceleratorTable and MenuBar dispatch
-        so focused input widgets receive arrow keys, +/-, Space, and text keys
-        natively on wxGTK3.
+        ''' Intercept key events before AcceleratorTable dispatch so focused
+        input widgets receive typing, Delete/Backspace, arrow keys, +/-, and
+        Space natively on wxGTK3.
         '''
         key_code = event.GetKeyCode()
         is_list_nav_key = key_code in (wx.WXK_UP, wx.WXK_DOWN, wx.WXK_SPACE)
 
         if self.is_input_control_focused(include_list_controls = is_list_nav_key):
             self.deactivate_accelerator_table()
-            if self._is_panel_toggle_chord(event):
-                event.Skip()
-            elif hasattr(event, 'DoAllowNextEvent'):
+            # Workaround for upstream wxWidgets 3.2.8 wxGTK3 bug in
+            # src/gtk/window.cpp SendCharHookEvent() (checks unmodified
+            # `event.IsNextEventAllowed()` instead of `eventCharHook`):
+            # NEVER call Skip(False) + DoAllowNextEvent() here, as it swallows
+            # every keystroke on wxGTK3. Calling event.Skip() after clearing
+            # the AcceleratorTable delivers all editing/cursor keys natively
+            # while unhandled dock/view chords (Alt+R, Ctrl+R, ...) still
+            # reach the MenuBar via wxgtk_tlw_key_press_event().
+            cmd_down = event.CmdDown() if hasattr(event, 'CmdDown') else False
+            if (
+                (event.ControlDown() or cmd_down)
+                and not event.AltDown()
+                and not event.ShiftDown()
+                and key_code in (ord('Z'), ord('z'))
+            ):
+                # GtkEntry has no native Ctrl+Z undo; block bare Ctrl+Z so it
+                # does not fall through to the MenuBar 'Undo Zoom' accelerator.
                 event.Skip(False)
-                event.DoAllowNextEvent()
-            else:
-                event.Skip()
+                return
+            event.Skip()
             return
 
         self.activate_accelerator_table()
